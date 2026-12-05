@@ -27,7 +27,11 @@ impl Document {
     ///
     /// Object streams are skipped for an encrypted document, which is written with every
     /// object serialized individually instead. See [`Document::save_modern`].
-    pub fn save_with_options<W: Write>(&mut self, target: &mut W, options: crate::SaveOptions) -> Result<()> {
+    pub fn save_with_options<W: Write>(
+        &mut self,
+        target: &mut W,
+        options: crate::SaveOptions,
+    ) -> Result<()> {
         // Xref streams and object streams are independent; select the requested type here so it
         // applies to whichever path writes the body. Both arrived in PDF 1.5, so bump the version.
         if options.use_xref_streams {
@@ -70,12 +74,24 @@ impl Document {
     }
 
     fn save_internal<W: Write>(&mut self, target: &mut W) -> Result<()> {
+        // Cross-reference streams arrived in PDF 1.5, so the header must
+        // advertise at least that version even when the caller set the xref
+        // type directly instead of going through `save_with_options`.
+        if matches!(self.reference_table.cross_reference_type, XrefType::CrossReferenceStream)
+            && self.version.as_str() < "1.5"
+        {
+            self.version = "1.5".to_string();
+        }
+
         let mut target = CountingWrite {
             inner: target,
             bytes_written: 0,
         };
 
-        let mut xref = Xref::new(self.max_id + 1, self.reference_table.cross_reference_type);
+        let mut xref = Xref::new(
+            self.max_id.saturating_add(1),
+            self.reference_table.cross_reference_type,
+        );
         writeln!(target, "%PDF-{}", self.version)?;
 
         Writer::write_binary_mark(&mut target, &self.binary_mark)?;
@@ -93,7 +109,10 @@ impl Document {
     /// Write the cross-reference data in the requested form, then the
     /// `startxref` pointer that closes the file.
     fn write_xref_and_trailer<W: Write>(
-        &mut self, target: &mut CountingWrite<&mut W>, xref: &mut Xref, xref_start: usize,
+        &mut self,
+        target: &mut CountingWrite<&mut W>,
+        xref: &mut Xref,
+        xref_start: usize,
     ) -> Result<()> {
         // Pick right cross reference stream.
         match xref.cross_reference_type {
@@ -111,7 +130,11 @@ impl Document {
     }
 
     /// Save PDF with object streams enabled
-    fn save_with_object_streams<W: Write>(&mut self, target: &mut W, options: crate::SaveOptions) -> Result<()> {
+    fn save_with_object_streams<W: Write>(
+        &mut self,
+        target: &mut W,
+        options: crate::SaveOptions,
+    ) -> Result<()> {
         use crate::ObjectStream;
         use std::collections::HashMap;
 
@@ -132,7 +155,10 @@ impl Document {
             bytes_written: 0,
         };
 
-        let mut xref = Xref::new(self.max_id + 1, self.reference_table.cross_reference_type);
+        let mut xref = Xref::new(
+            self.max_id.saturating_add(1),
+            self.reference_table.cross_reference_type,
+        );
         writeln!(target, "%PDF-{}", self.version)?;
         Writer::write_binary_mark(&mut target, &self.binary_mark)?;
 
@@ -185,11 +211,14 @@ impl Document {
             Writer::write_indirect_object(&mut target, id, generation, object, &mut xref)?;
         }
 
-        // Write object streams
-        let mut stream_count = 0;
+        // Write object streams. Each container takes its own object number,
+        // allocated through the checked path so a document already at the
+        // limit fails instead of wrapping onto object 0.
         for obj_stream in object_streams.into_iter() {
-            let stream_id = self.max_id + 1 + stream_count;
-            let stream_obj = obj_stream.to_stream_object().map_err(std::io::Error::other)?;
+            let (stream_id, _) = self.try_new_object_id().map_err(std::io::Error::other)?;
+            let stream_obj = obj_stream
+                .to_stream_object()
+                .map_err(std::io::Error::other)?;
 
             // Record compressed objects in xref. The index must match the order
             // the stream actually stores its members in.
@@ -204,12 +233,14 @@ impl Document {
             }
 
             // Write the object stream
-            Writer::write_indirect_object(&mut target, stream_id, 0, &Object::Stream(stream_obj), &mut xref)?;
-            stream_count += 1;
+            Writer::write_indirect_object(
+                &mut target,
+                stream_id,
+                0,
+                &Object::Stream(stream_obj),
+                &mut xref,
+            )?;
         }
-
-        // Update max_id to account for object streams
-        self.max_id += stream_count;
 
         let xref_start = target.bytes_written;
         self.write_xref_and_trailer(&mut target, &mut xref, xref_start)
@@ -220,11 +251,15 @@ impl Document {
     /// Insert an `Object` to the end of the PDF (not visible when inspecting `Document`).
     /// Note: This is different from the "Cross Reference Table".
     fn write_cross_reference_stream<W: Write>(
-        &mut self, file: &mut CountingWrite<&mut W>, xref: &mut Xref, xref_start: u32,
+        &mut self,
+        file: &mut CountingWrite<&mut W>,
+        xref: &mut Xref,
+        xref_start: u32,
     ) -> Result<()> {
-        // Increment max_id to account for CRS.
-        self.max_id += 1;
-        let new_obj_id_for_crs = self.max_id;
+        // Reserve an object number for the cross-reference stream itself.
+        let (new_obj_id_for_crs, _) = self
+            .try_new_object_id()
+            .map_err(std::io::Error::other)?;
         xref.insert(
             new_obj_id_for_crs,
             XrefEntry::Normal {
@@ -232,11 +267,13 @@ impl Document {
                 generation: 0,
             },
         );
-        self.trailer.set("Type", Name(b"XRef".to_vec()));
-        // Update `max_id` in trailer
-        self.trailer.set("Size", i64::from(self.max_id + 1));
+        self.trailer.set("Type", Name(b"XRef".to_vec().into()));
+        // Update `max_id` in trailer. Compute `/Size` in i64 so it stays
+        // correct even for the highest representable object numbers.
+        self.trailer.set("Size", i64::from(self.max_id) + 1);
         // `[u8, u32, u16]` per entry (the PDF default is `[1 2 1]`).
-        self.trailer.set("W", Array(vec![Integer(1), Integer(4), Integer(2)]));
+        self.trailer
+            .set("W", Array(vec![Integer(1), Integer(4), Integer(2)]));
         // Note that `ASCIIHexDecode` does not work correctly,
         // but is still useful for debugging sometimes.
         let filter = XRefStreamFilter::None;
@@ -244,7 +281,7 @@ impl Document {
         self.trailer.set("Index", indexes);
 
         if filter == XRefStreamFilter::ASCIIHexDecode {
-            self.trailer.set("Filter", Name(b"ASCIIHexDecode".to_vec()));
+            self.trailer.set("Filter", Name(b"ASCIIHexDecode".to_vec().into()));
         } else {
             self.trailer.remove(b"Filter");
         }
@@ -266,7 +303,7 @@ impl Document {
     }
 
     fn write_trailer(&mut self, file: &mut dyn Write) -> Result<()> {
-        self.trailer.set("Size", i64::from(self.max_id + 1));
+        self.trailer.set("Size", i64::from(self.max_id) + 1);
         file.write_all(b"trailer\n")?;
         Writer::write_dictionary(file, &self.trailer)?;
         Ok(())
@@ -293,11 +330,13 @@ impl IncrementalDocument {
         self.save_internal(target)
     }
 
-    /// Reject the two cases we still cannot handle: a document that arrived
-    /// still-encrypted (no password was supplied), and the inconsistent case
-    /// of `encryption_state` set but `encrypt_object_id` missing (which should
+    /// Reject the cases we still cannot handle: a document that arrived
+    /// still-encrypted (no password was supplied), the inconsistent case of
+    /// `encryption_state` set but `encrypt_object_id` missing (which should
     /// not occur in practice — `decrypt_raw` records the id — but we guard
-    /// against it defensively).
+    /// against it defensively), and a previous revision whose cross-reference
+    /// table was rebuilt by scanning.  The last has no xref section to point
+    /// `/Prev` at, so appending would silently drop every unchanged object.
     fn check_incremental_save_supported(&self) -> Result<()> {
         let prev = self.get_prev_documents();
         if prev.is_encrypted() {
@@ -317,6 +356,14 @@ impl IncrementalDocument {
                  the /Encrypt object id was not recorded during decryption",
             ));
         }
+        if prev.xref_start == 0 && !self.get_prev_documents_bytes().is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "incremental update of a PDF with a reconstructed cross-reference \
+                 table is not supported: there is no previous xref section for /Prev, \
+                 so the append would not resolve unchanged objects (use a full save)",
+            ));
+        }
         Ok(())
     }
 
@@ -332,16 +379,35 @@ impl IncrementalDocument {
             bytes_written: 0,
         };
 
-        // Write previous document versions.
+        // Write previous document versions.  The appended cross-reference
+        // section is counted from the `%PDF-` header, not from the physical
+        // start of the file: readers keep parser positions header-relative
+        // when a file has junk before the header (pdfium
+        // `fpdf_parser_utility.cpp:79-94`, `cpdf_syntax_parser.cpp:133`;
+        // pdf.js `document.js:1161-1170` moves the stream start and
+        // `xref.js:753` adds it to every `startxref`).  Counting the junk
+        // prefix would make the new `startxref` and every appended object
+        // offset point `header_offset` bytes too far.
         let prev_document_bytes = self.get_prev_documents_bytes();
         target.inner.write_all(prev_document_bytes)?;
-        target.bytes_written += prev_document_bytes.len();
+        target.bytes_written = prev_document_bytes.len() - header_offset(prev_document_bytes);
 
         // Write/Append new document version.
         let mut xref = Xref::new(
-            self.new_document.max_id + 1,
-            self.get_prev_documents().reference_table.cross_reference_type,
+            self.new_document.max_id.saturating_add(1),
+            self.get_prev_documents()
+                .reference_table
+                .cross_reference_type,
         );
+        // Removed objects become free entries with generation + 1 so the new
+        // revision cannot resolve them through /Prev.
+        for id in self.deleted_objects() {
+            let generation = match self.get_prev_documents().reference_table.get(id.0) {
+                Some(XrefEntry::Normal { generation, .. }) => generation.saturating_add(1),
+                _ => 1,
+            };
+            xref.insert(id.0, XrefEntry::Free { generation });
+        }
 
         if let Some(last_byte) = prev_document_bytes.last()
             && *last_byte != b'\n'
@@ -363,7 +429,8 @@ impl IncrementalDocument {
             }
             if let Some(state) = encryption_state.as_ref() {
                 let mut encrypted = object.clone();
-                encryption::encrypt_object(state, (id, generation), &mut encrypted).map_err(std::io::Error::other)?;
+                encryption::encrypt_object(state, (id, generation), &mut encrypted)
+                    .map_err(std::io::Error::other)?;
                 Writer::write_indirect_object(&mut target, id, generation, &encrypted, &mut xref)?;
             } else {
                 Writer::write_indirect_object(&mut target, id, generation, object, &mut xref)?;
@@ -386,9 +453,9 @@ impl IncrementalDocument {
         let xref_start = target.bytes_written;
 
         // Pick right cross reference stream.
-        let write_result = self
-            .new_document
-            .write_xref_and_trailer(&mut target, &mut xref, xref_start);
+        let write_result =
+            self.new_document
+                .write_xref_and_trailer(&mut target, &mut xref, xref_start);
 
         // Restore the original in-memory trailer even if writing failed.
         if let Some(saved) = saved_trailer {
@@ -410,7 +477,10 @@ pub enum XRefStreamFilter {
 
 impl Writer {
     fn need_separator(object: &Object) -> bool {
-        matches!(*object, Null | Boolean(_) | Integer(_) | Real(_) | Reference(_))
+        matches!(
+            *object,
+            Null | Boolean(_) | Integer(_) | Real(_) | Reference(_)
+        )
     }
 
     fn need_end_separator(object: &Object) -> bool {
@@ -430,26 +500,24 @@ impl Writer {
     /// one. Object 0 is left out; only a table has to invent an entry for it,
     /// and [`Self::write_xref`] is where that happens.
     fn xref_sections(xref: &Xref) -> Vec<XrefSection> {
-        let mut sections = Vec::new();
-        let mut current = XrefSection::new(0);
+        let mut sections: Vec<XrefSection> = Vec::new();
 
-        for obj_id in 1..=xref.max_id() {
-            if let Some(entry) = xref.get(obj_id) {
-                if current.is_empty() {
-                    current = XrefSection::new(obj_id);
+        // Walk the actual entries, not every number up to the highest id: a
+        // sparse document with a high object number would otherwise take
+        // minutes to save. Entries iterate in ascending object order.
+        for (&obj_id, entry) in xref.entries.iter().filter(|(id, _)| **id >= 1) {
+            match sections.last_mut() {
+                // No number is missing between the section and this entry. The
+                // sum cannot overflow: it is at most `obj_id`.
+                Some(section) if section.starting_id + section.entries.len() as u32 == obj_id => {
+                    section.add_entry(entry.clone());
                 }
-                current.add_entry(entry.clone());
-            } else {
-                // Skip over the gap, but close the section first if one is open.
-                if !current.is_empty() {
-                    sections.push(current);
-                    current = XrefSection::new(0);
+                _ => {
+                    let mut section = XrefSection::new(obj_id);
+                    section.add_entry(entry.clone());
+                    sections.push(section);
                 }
             }
-        }
-
-        if !current.is_empty() {
-            sections.push(current);
         }
 
         sections
@@ -469,7 +537,10 @@ impl Writer {
         // its own — appending it to a section that starts later would attribute
         // that section's first entry to object 1. A document with no objects at
         // all still needs the lone entry, which the `insert` covers.
-        if sections.first().is_some_and(|section| section.starting_id == 1) {
+        if sections
+            .first()
+            .is_some_and(|section| section.starting_id == 1)
+        {
             sections[0].starting_id = 0;
         } else {
             sections.insert(0, XrefSection::new(0));
@@ -487,7 +558,10 @@ impl Writer {
     }
 
     /// Create stream for Cross reference stream.
-    fn create_xref_steam(xref: &Xref, filter: XRefStreamFilter) -> Result<(Vec<u8>, usize, Object)> {
+    fn create_xref_steam(
+        xref: &Xref,
+        filter: XRefStreamFilter,
+    ) -> Result<(Vec<u8>, usize, Object)> {
         let mut xref_stream = Vec::new();
         let mut xref_index = Vec::new();
 
@@ -495,14 +569,15 @@ impl Writer {
             // Add indexes to list
             xref_index.push(Integer(section.starting_id as i64));
             xref_index.push(Integer(section.entries.len() as i64));
-            // Add entries to stream
-            for (obj_id, entry) in (section.starting_id..).zip(section.entries) {
+            // Add entries to stream. An open-ended `starting_id..` range would
+            // overflow when it reaches `u32::MAX`.
+            for (obj_id, entry) in (section.starting_id..=u32::MAX).zip(section.entries) {
                 match entry {
-                    XrefEntry::Free => {
+                    XrefEntry::Free { generation } => {
                         // Type 0
                         xref_stream.push(0);
                         xref_stream.extend(obj_id.to_be_bytes());
-                        xref_stream.extend(vec![0, 0]); // TODO add generation number
+                        xref_stream.extend(generation.to_be_bytes());
                     }
                     XrefEntry::UnusableFree => {
                         // Type 0
@@ -540,7 +615,11 @@ impl Writer {
     }
 
     fn write_indirect_object<W: Write>(
-        file: &mut CountingWrite<&mut W>, id: u32, generation: u16, object: &Object, xref: &mut Xref,
+        file: &mut CountingWrite<&mut W>,
+        id: u32,
+        generation: u16,
+        object: &Object,
+        xref: &mut Xref,
     ) -> Result<()> {
         let offset = file.bytes_written as u32;
         xref.insert(id, XrefEntry::Normal { offset, generation });
@@ -549,13 +628,21 @@ impl Writer {
             "{} {} obj\n{}",
             id,
             generation,
-            if Writer::need_separator(object) { " " } else { "" }
+            if Writer::need_separator(object) {
+                " "
+            } else {
+                ""
+            }
         )?;
         Writer::write_object(file, object)?;
         writeln!(
             file,
             "{}\nendobj",
-            if Writer::need_end_separator(object) { " " } else { "" }
+            if Writer::need_end_separator(object) {
+                " "
+            } else {
+                ""
+            }
         )?;
         Ok(())
     }
@@ -732,6 +819,17 @@ impl<W: Write> Write for CountingWrite<W> {
     }
 }
 
+/// Byte offset of the `%PDF-` header in a previous revision, or 0 when the
+/// bytes are empty or contain no header.  This is the base that cross-reference
+/// offsets are measured from; the reader strips the same prefix in
+/// `Reader::read` (`reader.rs`), matching pdfium and pdf.js.
+fn header_offset(bytes: &[u8]) -> usize {
+    bytes
+        .windows(5)
+        .position(|window| window == b"%PDF-")
+        .unwrap_or(0)
+}
+
 #[test]
 fn save_document() {
     let mut doc = Document::with_version("1.5");
@@ -739,8 +837,10 @@ fn save_document() {
     doc.objects.insert((2, 0), Boolean(true));
     doc.objects.insert((3, 0), Integer(3));
     doc.objects.insert((4, 0), Real(0.5));
-    doc.objects
-        .insert((5, 0), String("text((\r)".as_bytes().to_vec(), StringFormat::Literal));
+    doc.objects.insert(
+        (5, 0),
+        String("text((\r)".as_bytes().to_vec(), StringFormat::Literal),
+    );
     doc.objects.insert(
         (6, 0),
         String("text((\r)".as_bytes().to_vec(), StringFormat::Hexadecimal),
@@ -749,8 +849,10 @@ fn save_document() {
     doc.objects.insert((8, 0), Reference((1, 0)));
     doc.objects
         .insert((9, 2), Array(vec![Integer(1), Integer(2), Integer(3)]));
-    doc.objects
-        .insert((11, 0), Stream(Stream::new(Dictionary::new(), vec![0x41, 0x42, 0x43])));
+    doc.objects.insert(
+        (11, 0),
+        Stream(Stream::new(Dictionary::new(), vec![0x41, 0x42, 0x43])),
+    );
     let mut dict = Dictionary::new();
     dict.set("A", Null);
     dict.set("B", false);

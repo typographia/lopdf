@@ -12,7 +12,7 @@ pub fn text_string(text: &str) -> Object {
     }
     let mut string = Vec::new();
     encodings::encode_utf16_be(text, &mut string);
-    Object::String(string, StringFormat::Hexadecimal)
+    Object::String(string.into(), StringFormat::Hexadecimal)
 }
 
 /// Decodes a text string.
@@ -50,7 +50,8 @@ pub fn decode_text_string(obj: &Object) -> Result<String> {
 #[cfg(test)]
 mod test {
     use crate::{
-        Object, StringFormat, common_data_structures::decode_text_string, encodings, text_string, writer::Writer,
+        Object, StringFormat, common_data_structures::decode_text_string, encodings, text_string,
+        writer::Writer,
     };
 
     #[test]

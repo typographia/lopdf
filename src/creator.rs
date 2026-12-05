@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::{Dictionary, Document, Object, ObjectId};
+use crate::{Dictionary, Document, Error, MAX_OBJECT_NUMBER, Object, ObjectId, PdfName};
 #[cfg(feature = "font_embedding")]
 use crate::{FontData, Stream};
 
@@ -12,20 +12,58 @@ impl Document {
     }
 
     /// Create an object ID.
+    ///
+    /// # Panics
+    ///
+    /// Panics once no object number above [`Document::max_id`] is available.
+    /// Use [`Document::try_new_object_id`] to get an error instead.
     pub fn new_object_id(&mut self) -> ObjectId {
-        self.max_id += 1;
-        (self.max_id, 0)
+        self.try_new_object_id().unwrap_or_else(|err| panic!("{err}"))
+    }
+
+    /// Create the next object ID, or return [`Error::ObjectIdOverflow`] when the
+    /// next number would exceed [`MAX_OBJECT_NUMBER`].
+    pub fn try_new_object_id(&mut self) -> Result<ObjectId> {
+        let next = self
+            .max_id
+            .checked_add(1)
+            .filter(|id| *id <= MAX_OBJECT_NUMBER)
+            .ok_or(Error::ObjectIdOverflow)?;
+        self.max_id = next;
+        Ok((next, 0))
     }
 
     /// Add PDF object into document's object list.
+    ///
+    /// # Panics
+    ///
+    /// Panics once no object number is available; see [`Document::try_add_object`].
     pub fn add_object<T: Into<Object>>(&mut self, object: T) -> ObjectId {
-        self.max_id += 1;
-        let id = (self.max_id, 0);
-        self.objects.insert(id, object.into());
-        id
+        self.try_add_object(object)
+            .unwrap_or_else(|err| panic!("{err}"))
     }
 
+    /// Add an object, returning [`Error::ObjectIdOverflow`] instead of panicking
+    /// when the object number limit has been reached.
+    pub fn try_add_object<T: Into<Object>>(&mut self, object: T) -> Result<ObjectId> {
+        let id = self.try_new_object_id()?;
+        self.objects.insert(id, object.into());
+        Ok(id)
+    }
+
+    /// Insert an object under an explicit id.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `id` is above [`MAX_OBJECT_NUMBER`]: such a number cannot be
+    /// expressed in a conforming cross-reference table.
     pub fn set_object<T: Into<Object>>(&mut self, id: ObjectId, object: T) {
+        assert!(
+            id.0 <= MAX_OBJECT_NUMBER,
+            "object ID {} exceeds the PDF limit of {}",
+            id.0,
+            MAX_OBJECT_NUMBER
+        );
         self.objects.insert(id, object.into());
     }
 
@@ -45,7 +83,10 @@ impl Document {
     pub fn remove_annot(&mut self, object_id: &ObjectId) -> Result<()> {
         for (_, page_id) in self.get_pages() {
             // `/Annots` may be missing, an array in the page, or a reference to an array.
-            let annots_id = match self.get_dictionary(page_id).and_then(|page| page.get(b"Annots")) {
+            let annots_id = match self
+                .get_dictionary(page_id)
+                .and_then(|page| page.get(b"Annots"))
+            {
                 Ok(Object::Reference(id)) => Some(*id),
                 Ok(Object::Array(_)) => None,
                 _ => continue,
@@ -100,10 +141,16 @@ impl Document {
     /// Add XObject to a page.
     ///
     /// Get Object that has the key `Resources -> XObject`.
-    pub fn add_xobject<N: Into<Vec<u8>>>(
-        &mut self, page_id: ObjectId, xobject_name: N, xobject_id: ObjectId,
+    pub fn add_xobject<N: Into<PdfName>>(
+        &mut self,
+        page_id: ObjectId,
+        xobject_name: N,
+        xobject_id: ObjectId,
     ) -> Result<()> {
-        if let Ok(resources) = self.get_or_create_resources(page_id).and_then(Object::as_dict_mut) {
+        if let Ok(resources) = self
+            .get_or_create_resources(page_id)
+            .and_then(Object::as_dict_mut)
+        {
             if !resources.has(b"XObject") {
                 resources.set("XObject", Dictionary::new());
             }
@@ -124,14 +171,22 @@ impl Document {
     /// Add Graphics State to a page.
     ///
     /// Get Object that has the key `Resources -> ExtGState`.
-    pub fn add_graphics_state<N: Into<Vec<u8>>>(
-        &mut self, page_id: ObjectId, gs_name: N, gs_id: ObjectId,
+    pub fn add_graphics_state<N: Into<PdfName>>(
+        &mut self,
+        page_id: ObjectId,
+        gs_name: N,
+        gs_id: ObjectId,
     ) -> Result<()> {
-        if let Ok(resources) = self.get_or_create_resources(page_id).and_then(Object::as_dict_mut) {
+        if let Ok(resources) = self
+            .get_or_create_resources(page_id)
+            .and_then(Object::as_dict_mut)
+        {
             if !resources.has(b"ExtGState") {
                 resources.set("ExtGState", Dictionary::new());
             }
-            let states = resources.get_mut(b"ExtGState").and_then(Object::as_dict_mut)?;
+            let states = resources
+                .get_mut(b"ExtGState")
+                .and_then(Object::as_dict_mut)?;
             states.set(gs_name, Object::Reference(gs_id));
         }
         Ok(())
@@ -309,7 +364,10 @@ pub mod tests {
         doc.trailer.set("Info", info_id);
         doc.trailer.set(
             "ID",
-            Object::Array(vec![Object::string_literal(b"ABC"), Object::string_literal(b"DEF")]),
+            Object::Array(vec![
+                Object::string_literal(b"ABC"),
+                Object::string_literal(b"DEF"),
+            ]),
         );
         doc.compress();
         doc
@@ -360,7 +418,10 @@ pub mod tests {
         doc.trailer.set("Info", info_id);
         doc.trailer.set(
             "ID",
-            Object::Array(vec![Object::string_literal(b"ABC"), Object::string_literal(b"DEF")]),
+            Object::Array(vec![
+                Object::string_literal(b"ABC"),
+                Object::string_literal(b"DEF"),
+            ]),
         );
         doc.compress();
         doc
@@ -421,7 +482,10 @@ pub mod tests {
         let font_dict = font_obj.as_dict().unwrap();
 
         // Check base font name
-        assert_eq!(font_dict.get(b"BaseFont").unwrap(), &Object::Name(b"MyFont".to_vec()));
+        assert_eq!(
+            font_dict.get(b"BaseFont").unwrap(),
+            &Object::Name(b"MyFont".to_vec())
+        );
 
         // Check encoding
         assert_eq!(
@@ -430,7 +494,11 @@ pub mod tests {
         );
 
         // Check font descriptor exists and is referenced
-        let descriptor_ref = font_dict.get(b"FontDescriptor").unwrap().as_reference().unwrap();
+        let descriptor_ref = font_dict
+            .get(b"FontDescriptor")
+            .unwrap()
+            .as_reference()
+            .unwrap();
         let descriptor_obj = doc.get_object(descriptor_ref).unwrap().as_dict().unwrap();
         assert_eq!(
             descriptor_obj.get(b"FontName").unwrap(),
@@ -438,7 +506,11 @@ pub mod tests {
         );
 
         // Check font file is embedded
-        let font_file_ref = descriptor_obj.get(b"FontFile2").unwrap().as_reference().unwrap();
+        let font_file_ref = descriptor_obj
+            .get(b"FontFile2")
+            .unwrap()
+            .as_reference()
+            .unwrap();
         let font_stream = doc.get_object(font_file_ref).unwrap().as_stream().unwrap();
         assert_eq!(font_stream.content, font_file);
     }

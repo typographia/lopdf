@@ -49,6 +49,26 @@ pub struct LoadOptions {
     ///
     /// `None` (the default) applies no limit.
     pub max_decompressed_size: Option<usize>,
+    /// File encryption key for an Adobe.PubSec document, already unwrapped by
+    /// the host (lopdf does not parse CMS).  When the /Encrypt handler is
+    /// Adobe.PubSec and this is set, the key is used instead of a password.
+    pub pubsec_file_key: Option<Vec<u8>>,
+    /// Rebuild the cross-reference table by scanning for indirect objects
+    /// before reading it, instead of trusting the stored table.
+    ///
+    /// Set this for a file whose offsets are known to be wrong, for example
+    /// after bytes were inserted or removed before the objects.  Defaults to
+    /// `false`; lenient loading still rebuilds when the stored table cannot be
+    /// used at all.
+    pub force_reconstruct: bool,
+    /// Intern structurally identical dictionaries while loading.
+    ///
+    /// Form-heavy generators (notably TeX/PGF) can repeat the same large
+    /// `/Resources` dictionary on thousands of Form XObjects.  Interning
+    /// stores one copy and lets the objects share it; dictionaries are
+    /// copy-on-write, so later edits through `set`/`get_mut` stay isolated.
+    /// Defaults to `false`; Torcular's reader enables it.
+    pub intern_dictionaries: bool,
 }
 
 impl std::fmt::Debug for LoadOptions {
@@ -58,6 +78,9 @@ impl std::fmt::Debug for LoadOptions {
             .field("filter", &self.filter.map(|_| "fn(..)"))
             .field("strict", &self.strict)
             .field("max_decompressed_size", &self.max_decompressed_size)
+            .field("force_reconstruct", &self.force_reconstruct)
+            .field("pubsec_file_key", &self.pubsec_file_key.is_some())
+            .field("intern_dictionaries", &self.intern_dictionaries)
             .finish()
     }
 }

@@ -1,5 +1,5 @@
 use crate::Result;
-use crate::{Document, Object, ObjectId};
+use crate::{Document, Object, ObjectId, PdfName};
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
@@ -10,7 +10,9 @@ impl Document {
         if let Ok(info) = self.trailer.get_mut(b"Info")
             && let Some(dict) = match info {
                 Object::Dictionary(dict) => Some(dict),
-                Object::Reference(id) => self.objects.get_mut(id).and_then(|o| o.as_dict_mut().ok()),
+                Object::Reference(id) => {
+                    self.objects.get_mut(id).and_then(|o| o.as_dict_mut().ok())
+                }
                 _ => None,
             }
         {
@@ -43,13 +45,20 @@ impl Document {
     pub fn delete_pages(&mut self, page_numbers: &[u32]) {
         let pages = self.get_pages();
         for page_number in page_numbers {
-            if let Some(page) = pages.get(page_number).and_then(|page_id| self.delete_object(*page_id)) {
+            if let Some(page) = pages
+                .get(page_number)
+                .and_then(|page_id| self.delete_object(*page_id))
+            {
                 let mut page_tree_ref = page
                     .as_dict()
                     .and_then(|dict| dict.get(b"Parent"))
                     .and_then(Object::as_reference);
                 while let Ok(page_tree_id) = page_tree_ref {
-                    if let Some(page_tree) = self.objects.get_mut(&page_tree_id).and_then(|pt| pt.as_dict_mut().ok()) {
+                    if let Some(page_tree) = self
+                        .objects
+                        .get_mut(&page_tree_id)
+                        .and_then(|pt| pt.as_dict_mut().ok())
+                    {
                         if let Ok(count) = page_tree.get(b"Count").and_then(Object::as_i64) {
                             page_tree.set("Count", count - 1);
                         }
@@ -65,9 +74,11 @@ impl Document {
     /// Prune all unused objects.
     pub fn prune_objects(&mut self) -> Vec<ObjectId> {
         let mut ids = vec![];
-        let refs = self.traverse_objects(|_| {});
+        // Use the traversal's membership set: a linear `Vec::contains` per
+        // object made pruning quadratic in the document size.
+        let refs = self.traverse_objects_inner(&|_| {});
         for id in self.objects.keys() {
-            if !refs.contains(id) {
+            if !refs.seen.contains(id) {
                 ids.push(*id);
             }
         }
@@ -91,9 +102,9 @@ impl Document {
                 }
             }
             Object::Dictionary(dict) => {
-                let keys: Vec<Vec<u8>> = dict
+                let keys: Vec<PdfName> = dict
                     .iter()
-                    .filter(|&(_, item): &(&Vec<u8>, &Object)| match *item {
+                    .filter(|&(_, item): &(&PdfName, &Object)| match *item {
                         Object::Reference(ref_id) => ref_id == id,
                         _ => false,
                     })
@@ -270,7 +281,9 @@ impl Document {
     }
 
     pub fn change_page_content(&mut self, page_id: ObjectId, content: Vec<u8>) -> Result<()> {
-        let contents = self.get_dictionary(page_id).and_then(|page| page.get(b"Contents"))?;
+        let contents = self
+            .get_dictionary(page_id)
+            .and_then(|page| page.get(b"Contents"))?;
         match contents {
             Object::Reference(id) => self.change_content_stream(*id, content),
             Object::Array(arr) => {

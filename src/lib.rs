@@ -11,6 +11,7 @@ pub mod xref;
 #[macro_use]
 mod object;
 mod document;
+mod object_store;
 mod incremental_document;
 
 mod bookmarks;
@@ -19,7 +20,7 @@ mod common_data_structures;
 mod creator;
 mod datetime;
 mod destinations;
-mod encodings;
+pub mod encodings;
 mod error;
 mod outlines;
 mod processor;
@@ -37,12 +38,16 @@ mod save_options;
 mod font;
 
 pub use document::Document;
-pub use object::{Dictionary, Object, ObjectId, Stream, StringFormat};
+pub use object::{
+    Dictionary, MAX_OBJECT_NUMBER, Object, ObjectId, PdfName, PdfString, Stream, StringFormat,
+};
+pub use object_store::ObjectStore;
 
 pub use bookmarks::Bookmark;
 pub use common_data_structures::{decode_text_string, text_string};
 pub use datetime::DateTime;
 pub use destinations::Destination;
+pub use encodings::cmap::ToUnicodeCMap;
 pub use encodings::{Encoding, encode_utf8, encode_utf16_be};
 pub use encryption::{EncryptionState, EncryptionVersion, Permissions};
 pub use error::{DecompressError, Error, ParseError, Result};
@@ -50,7 +55,7 @@ pub use incremental_document::IncrementalDocument;
 pub use load_options::{FilterFunc, LoadOptions};
 pub use object_stream::{ObjectStream, ObjectStreamBuilder, ObjectStreamConfig};
 pub use outlines::Outline;
-pub use reader::{PdfMetadata, Reader};
+pub use reader::{PdfMetadata, RangeSource, Reader};
 pub use save_options::{SaveOptions, SaveOptionsBuilder};
 pub use toc::{Toc, TocType};
 

@@ -1,5 +1,119 @@
+
 use std::collections::BTreeMap;
 use std::io::{Result, Write};
+
+use crate::MAX_OBJECT_NUMBER;
+use crate::object_store::DENSE_LIMIT;
+
+type DenseRef<'a> = std::iter::FilterMap<
+    std::slice::Iter<'a, Option<(u32, XrefEntry)>>,
+    fn(&'a Option<(u32, XrefEntry)>) -> Option<(&'a u32, &'a XrefEntry)>,
+>;
+type StoreIter<'a> = std::iter::Chain<DenseRef<'a>, std::collections::btree_map::Iter<'a, u32, XrefEntry>>;
+type StoreIntoIter = std::iter::Chain<
+    std::iter::Flatten<std::vec::IntoIter<Option<(u32, XrefEntry)>>>,
+    std::collections::btree_map::IntoIter<u32, XrefEntry>,
+>;
+
+#[allow(clippy::needless_lifetimes)]
+fn dense_ref<'a>(entry: &'a Option<(u32, XrefEntry)>) -> Option<(&'a u32, &'a XrefEntry)> {
+    entry.as_ref().map(|(id, value)| (id, value))
+}
+
+/// Cross-reference entries indexed by object number.
+///
+/// Small ids use the same dense `Vec` as before; ids at or above
+/// [`DENSE_LIMIT`] live in a `BTreeMap` so a forged high id costs one entry
+/// instead of a multi-gigabyte allocation.  Iteration is still ascending.
+#[derive(Debug, Clone, Default)]
+pub struct XrefStore {
+    entries: Vec<Option<(u32, XrefEntry)>>,
+    overflow: BTreeMap<u32, XrefEntry>,
+    len: usize,
+}
+
+impl XrefStore {
+    pub fn new() -> Self { Self::default() }
+    pub fn len(&self) -> usize { self.len }
+    pub fn is_empty(&self) -> bool { self.len == 0 }
+    pub fn get(&self, id: &u32) -> Option<&XrefEntry> {
+        if *id >= DENSE_LIMIT {
+            self.overflow.get(id)
+        } else {
+            let entry = self.entries.get(*id as usize)?.as_ref()?;
+            (entry.0 == *id).then_some(&entry.1)
+        }
+    }
+    pub fn contains_key(&self, id: &u32) -> bool { self.get(id).is_some() }
+    pub fn insert(&mut self, id: u32, entry: XrefEntry) {
+        // Object numbers above the PDF limit are not representable in a
+        // conforming file; dropping them keeps a forged id from inflating
+        // the table or allocating for it.
+        if id > MAX_OBJECT_NUMBER {
+            return;
+        }
+        if id >= DENSE_LIMIT {
+            if self.overflow.insert(id, entry).is_none() { self.len += 1; }
+            return;
+        }
+        let index = id as usize;
+        if self.entries.len() <= index {
+            self.entries.resize_with(index + 1, || None);
+        }
+        if self.entries[index].is_none() { self.len += 1; }
+        self.entries[index] = Some((id, entry));
+    }
+    pub fn remove(&mut self, id: &u32) -> Option<XrefEntry> {
+        if *id >= DENSE_LIMIT {
+            let entry = self.overflow.remove(id)?;
+            self.len -= 1;
+            return Some(entry);
+        }
+        let slot = self.entries.get_mut(*id as usize)?.take()?;
+        if slot.0 != *id {
+            self.entries[*id as usize] = Some(slot);
+            return None;
+        }
+        self.len -= 1;
+        Some(slot.1)
+    }
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.overflow.clear();
+        self.len = 0;
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&u32, &XrefEntry)> {
+        self.entries
+            .iter()
+            .filter_map(dense_ref as fn(_) -> _)
+            .chain(self.overflow.iter())
+    }
+    pub fn keys(&self) -> impl DoubleEndedIterator<Item = &u32> {
+        self.iter().map(|(id, _)| id)
+    }
+    pub fn values(&self) -> impl DoubleEndedIterator<Item = &XrefEntry> {
+        self.iter().map(|(_, value)| value)
+    }
+}
+
+impl<'a> IntoIterator for &'a XrefStore {
+    type Item = (&'a u32, &'a XrefEntry);
+    type IntoIter = StoreIter<'a>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries
+            .iter()
+            .filter_map(dense_ref as fn(_) -> _)
+            .chain(self.overflow.iter())
+    }
+}
+
+impl IntoIterator for XrefStore {
+    type Item = (u32, XrefEntry);
+    type IntoIter = StoreIntoIter;
+    fn into_iter(self) -> Self::IntoIter {
+        self.entries.into_iter().flatten().chain(self.overflow)
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Xref {
@@ -9,7 +123,7 @@ pub struct Xref {
     pub cross_reference_type: XrefType,
 
     /// Entries for indirect object.
-    pub entries: BTreeMap<u32, XrefEntry>,
+    pub entries: XrefStore,
 
     /// Total number of entries (including free entries), equal to the highest object number plus 1.
     pub size: u32,
@@ -25,7 +139,7 @@ pub enum XrefType {
 
 #[derive(Debug, Clone)]
 pub enum XrefEntry {
-    Free, // TODO add generation number
+    Free { generation: u16 },
     UnusableFree,
     Normal { offset: u32, generation: u16 },
     Compressed { container: u32, index: u16 },
@@ -41,7 +155,7 @@ impl Xref {
     pub fn new(size: u32, xref_type: XrefType) -> Xref {
         Xref {
             cross_reference_type: xref_type,
-            entries: BTreeMap::new(),
+            entries: XrefStore::new(),
             size,
         }
     }
@@ -51,15 +165,34 @@ impl Xref {
     }
 
     pub fn insert(&mut self, id: u32, entry: XrefEntry) {
+        // Object numbers above the PDF limit cannot appear in a conforming
+        // file; dropping them keeps /Size representable and the store sparse.
+        if id > MAX_OBJECT_NUMBER {
+            return;
+        }
         self.entries.insert(id, entry);
         self.size = self.size.max(id.saturating_add(1));
     }
 
-    /// Combine Xref entries. Only add them if they do not exists already.
-    /// Do not replace existing entries.
+    /// Combine Xref entries.  Newer sections win; between two live entries
+    /// for the same object number the higher generation wins (pdfium
+    /// CPDF_CrossRefTable, cpdf_cross_ref_table.cpp:74,85-93).
     pub fn merge(&mut self, xref: Xref) {
         for (id, entry) in xref.entries {
-            self.entries.entry(id).or_insert(entry);
+            let replace = match (&entry, self.entries.get(&id)) {
+                (_, None) => true,
+                (
+                    XrefEntry::Normal {
+                        generation: incoming,
+                        ..
+                    },
+                    Some(XrefEntry::Normal { generation, .. }),
+                ) => incoming > generation,
+                _ => false,
+            };
+            if replace {
+                self.entries.insert(id, entry);
+            }
         }
     }
 
@@ -68,7 +201,7 @@ impl Xref {
     }
 
     pub fn max_id(&self) -> u32 {
-        match self.entries.keys().max() {
+        match self.entries.keys().next_back() {
             Some(&id) => id,
             None => 0,
         }
@@ -89,7 +222,13 @@ impl XrefEntry {
         let mut result = Vec::new();
 
         match self {
-            XrefEntry::Free | XrefEntry::UnusableFree => {
+            XrefEntry::Free { generation } => {
+                // Type 0: Free object
+                encode_field(0, widths[0], &mut result);
+                encode_field(0, widths[1], &mut result); // Next free object
+                encode_field(u64::from(*generation), widths[2], &mut result);
+            }
+            XrefEntry::UnusableFree => {
                 // Type 0: Free object
                 encode_field(0, widths[0], &mut result);
                 encode_field(0, widths[1], &mut result); // Next free object
@@ -118,11 +257,14 @@ impl XrefEntry {
             XrefEntry::Normal { offset, generation } => {
                 writeln!(file, "{offset:>010} {generation:>05} n ")?;
             }
-            XrefEntry::Compressed { container: _, index: _ } => {
+            XrefEntry::Compressed {
+                container: _,
+                index: _,
+            } => {
                 writeln!(file, "{:>010} {:>05} f ", 0, 65535)?;
             }
-            XrefEntry::Free => {
-                writeln!(file, "{:>010} {:>05} f ", 0, 0)?;
+            XrefEntry::Free { generation } => {
+                writeln!(file, "{:>010} {generation:>05} f ", 0)?;
             }
             XrefEntry::UnusableFree => {
                 writeln!(file, "{:>010} {:>05} f ", 0, 65535)?;
@@ -185,7 +327,11 @@ pub struct XrefStreamBuilder<'a> {
 impl<'a> XrefStreamBuilder<'a> {
     /// Create a new builder from an Xref
     pub fn new(xref: &'a Xref) -> Self {
-        let entries: Vec<_> = xref.entries.iter().map(|(&id, entry)| (id, entry)).collect();
+        let entries: Vec<_> = xref
+            .entries
+            .iter()
+            .map(|(&id, entry)| (id, entry))
+            .collect();
 
         Self {
             xref,
@@ -310,5 +456,27 @@ fn bytes_needed(value: u64) -> usize {
         1
     } else {
         (64 - value.leading_zeros()).div_ceil(8) as usize
+    }
+}
+
+#[cfg(feature = "rayon")]
+impl<'a> rayon::iter::IntoParallelIterator for &'a XrefStore {
+    type Item = (&'a u32, &'a XrefEntry);
+    type Iter = rayon::iter::Chain<
+        rayon::iter::FilterMap<
+            rayon::slice::Iter<'a, Option<(u32, XrefEntry)>>,
+            fn(&'a Option<(u32, XrefEntry)>) -> Option<(&'a u32, &'a XrefEntry)>,
+        >,
+        rayon::collections::btree_map::Iter<'a, u32, XrefEntry>,
+    >;
+    fn into_par_iter(self) -> Self::Iter {
+        use rayon::prelude::*;
+        #[allow(clippy::needless_lifetimes)]
+        fn entry<'a>(entry: &'a Option<(u32, XrefEntry)>) -> Option<(&'a u32, &'a XrefEntry)> {
+            entry.as_ref().map(|(id, value)| (id, value))
+        }
+        let entry = entry
+            as fn(&'a Option<(u32, XrefEntry)>) -> Option<(&'a u32, &'a XrefEntry)>;
+        self.entries.par_iter().filter_map(entry).chain(self.overflow.par_iter())
     }
 }

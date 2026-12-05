@@ -94,10 +94,16 @@ mod jiff_impl {
             // offset means GMT. Formats are tried in order, each more lenient than the last,
             // and a `Zoned` is always returned to preserve the timezone.
             Zoned::strptime("%Y%m%d%H%M%S%#z", &value.0)
-                .or_else(|_| DateTime::strptime("%Y%m%d%H%M%SZ", &value.0).and_then(|dt| dt.in_tz("UTC")))
+                .or_else(|_| {
+                    DateTime::strptime("%Y%m%d%H%M%SZ", &value.0).and_then(|dt| dt.in_tz("UTC"))
+                })
                 .or_else(|_| Zoned::strptime("%Y%m%d%H%M%#z", &value.0))
-                .or_else(|_| DateTime::strptime("%Y%m%d%H%MZ", &value.0).and_then(|dt| dt.in_tz("UTC")))
-                .or_else(|_| Date::strptime("%Y%m%d", &value.0).and_then(|dt| dt.at(0, 0, 0, 0).in_tz("GMT")))
+                .or_else(|_| {
+                    DateTime::strptime("%Y%m%d%H%MZ", &value.0).and_then(|dt| dt.in_tz("UTC"))
+                })
+                .or_else(|_| {
+                    Date::strptime("%Y%m%d", &value.0).and_then(|dt| dt.at(0, 0, 0, 0).in_tz("GMT"))
+                })
         }
     }
 }
@@ -119,8 +125,10 @@ mod time_impl {
     impl From<PrimitiveDateTime> for Object {
         fn from(date: PrimitiveDateTime) -> Self {
             // D:%Y%m%d%H%M%SZ
-            let format =
-                time::format_description::parse_borrowed::<3>("D:[year][month][day][hour][minute][second]Z").unwrap();
+            let format = time::format_description::parse_borrowed::<3>(
+                "D:[year][month][day][hour][minute][second]Z",
+            )
+            .unwrap();
             date_literal(date.format(&format).unwrap())
         }
     }
@@ -209,7 +217,14 @@ impl Object {
     // Parses the `D`, `:` and `\` out of a `Object::String` to parse the date time
     fn datetime_string(&self) -> Option<String> {
         if let Object::String(bytes, _) = self {
-            String::from_utf8(bytes.iter().filter(|b| !b"D:'".contains(b)).cloned().collect()).ok()
+            String::from_utf8(
+                bytes
+                    .iter()
+                    .filter(|b| !b"D:'".contains(b))
+                    .cloned()
+                    .collect(),
+            )
+            .ok()
         } else {
             None
         }
