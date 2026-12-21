@@ -1589,48 +1589,64 @@ impl Stream {
         use std::cell::RefCell;
         use zlib_rs::{Inflate, InflateFlush, Status};
 
-        // A page's content and font streams are inflated one after another on
-        // the same thread.  Reusing one chunk avoids a 64 KiB allocation plus
-        // zeroing for every stream; the inflater overwrites the bytes it
-        // reports before they are read.
+        // A page's content, font and image streams are inflated one after
+        // another on the same thread.  Reusing one chunk avoids a 64 KiB
+        // allocation plus zeroing for every stream, and reusing the inflater
+        // state avoids a fresh window/state allocation for every one of a
+        // page's thousands of tiny image XObjects.
         thread_local! {
             static CHUNK: RefCell<Vec<u8>> = RefCell::new(vec![0u8; 64 * 1024]);
+            static INFLATER: RefCell<(Option<Inflate>, Option<Inflate>)> =
+                RefCell::new((None, None));
         }
 
-        CHUNK.with(|chunk| {
-            let mut chunk = chunk.borrow_mut();
-            let mut inflater = Inflate::new(zlib_header, 15);
-            let mut output = Vec::with_capacity(initial_capacity(input.len(), limit));
-            let mut consumed = 0usize;
-            loop {
-                let before_in = inflater.total_in();
-                let before_out = inflater.total_out();
-                let remaining = limit.map_or(usize::MAX, |max| max.saturating_sub(output.len()));
-                let chunk_len = chunk.len().min(remaining.saturating_add(1)).max(1);
-                let status = match inflater.decompress(
-                    &input[consumed..],
-                    &mut chunk[..chunk_len],
-                    InflateFlush::NoFlush,
-                ) {
-                    Ok(status) => status,
-                    // Keep bytes produced before a corrupt tail; the previous
-                    // Read adapter did the same for lenient page streams.
-                    Err(_) => break,
-                };
-                consumed += (inflater.total_in() - before_in) as usize;
-                let produced = (inflater.total_out() - before_out) as usize;
-                output.extend_from_slice(&chunk[..produced]);
-                if status == Status::StreamEnd
-                    || (produced == 0 && consumed == input.len())
-                    || consumed >= input.len()
-                {
-                    break;
+        INFLATER.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            let cell = if zlib_header { &mut slot.0 } else { &mut slot.1 };
+            let inflater = match cell {
+                Some(inflater) => {
+                    inflater.reset(zlib_header);
+                    inflater
                 }
-                if limit.is_some_and(|max| output.len() > max) {
-                    break;
+                None => {
+                    *cell = Some(Inflate::new(zlib_header, 15));
+                    cell.as_mut().expect("just installed")
                 }
-            }
-            output
+            };
+            CHUNK.with(|chunk| {
+                let mut chunk = chunk.borrow_mut();
+                let mut output = Vec::with_capacity(initial_capacity(input.len(), limit));
+                let mut consumed = 0usize;
+                loop {
+                    let before_in = inflater.total_in();
+                    let before_out = inflater.total_out();
+                    let remaining = limit.map_or(usize::MAX, |max| max.saturating_sub(output.len()));
+                    let chunk_len = chunk.len().min(remaining.saturating_add(1)).max(1);
+                    let status = match inflater.decompress(
+                        &input[consumed..],
+                        &mut chunk[..chunk_len],
+                        InflateFlush::NoFlush,
+                    ) {
+                        Ok(status) => status,
+                        // Keep bytes produced before a corrupt tail; the previous
+                        // Read adapter did the same for lenient page streams.
+                        Err(_) => break,
+                    };
+                    consumed += (inflater.total_in() - before_in) as usize;
+                    let produced = (inflater.total_out() - before_out) as usize;
+                    output.extend_from_slice(&chunk[..produced]);
+                    if status == Status::StreamEnd
+                        || (produced == 0 && consumed == input.len())
+                        || consumed >= input.len()
+                    {
+                        break;
+                    }
+                    if limit.is_some_and(|max| output.len() > max) {
+                        break;
+                    }
+                }
+                output
+            })
         })
     }
 
