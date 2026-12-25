@@ -3460,8 +3460,14 @@ impl<'a> Reader<'a> {
         let Ok((_, object)) = self.parse_raw_object(&self.buffer[*offset as usize..]) else {
             return false;
         };
-        let Ok(catalog) = object.as_dict() else {
-            return false;
+        // A stream is a dictionary plus data; pdfium's `CPDF_Object::GetDict`
+        // returns the stream dictionary wherever a dictionary is expected.
+        // bug_782596's root object is a stream whose dictionary carries
+        // `/Pages`, so recovery must accept it as a catalog candidate.
+        let catalog = match &object {
+            Object::Dictionary(dict) => dict,
+            Object::Stream(stream) => &stream.dict,
+            _ => return false,
         };
         if let Ok(kind) = catalog.get(b"Type").and_then(Object::as_name)
             && kind != b"Catalog"
@@ -3478,7 +3484,14 @@ impl<'a> Reader<'a> {
                 // `2 0 obj` holds a malformed dict).
                 true
             }
-            Ok(Object::Dictionary(pages)) => pages.has(b"Kids") || pages.has_type(b"Pages"),
+            Ok(Object::Dictionary(_)) => {
+                // bug_828049 writes `/Pages` as an inline dictionary whose
+                // nested `/Contents` dict is also malformed.  A catalog with
+                // an inline `/Pages` dictionary is still a usable recovered
+                // root; the page iterator treats a leaf-like node without
+                // `/Kids` as one page.
+                true
+            }
             _ => false,
         }
     }

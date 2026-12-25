@@ -529,11 +529,21 @@ fn null(input: ParserInput) -> NomResult<Object> {
 }
 
 fn array(depth: usize) -> impl Fn(ParserInput) -> NomResult<Vec<Object>> {
-    move |input| direct_array(input, depth)
+    move |input| direct_array(input, depth, false)
 }
 
 pub(crate) fn dictionary(input: ParserInput) -> NomResult<Dictionary> {
-    direct_dictionary(input, crate::reader::MAX_NESTING_DEPTH)
+    direct_dictionary(input, crate::reader::MAX_NESTING_DEPTH, false)
+}
+
+/// A `stream` keyword at the current token position.  Inside a stream
+/// dictionary, a producer can forget the closing `>>` (bug_828049:
+/// `<</Pages<</Contents<<>>stream`).  Closing the open dictionaries at the
+/// keyword is only enabled while parsing the dictionary that `stream()`
+/// consumes; ordinary direct objects, arrays and trailers stay strict.
+#[inline]
+fn stream_terminator(input: ParserInput) -> bool {
+    input.starts_with(b"stream") && input.get(6).is_some_and(|byte| is_whitespace(*byte))
 }
 
 fn name_pdf(input: ParserInput) -> NomResult<'_, PdfName> {
@@ -687,7 +697,7 @@ fn stream<'a>(
     recover_length: bool,
     recovery_bound: Option<usize>,
 ) -> NomResult<'a, Object> {
-    let (rest, dict) = direct_dictionary(input, crate::reader::MAX_NESTING_DEPTH)?;
+    let (rest, dict) = direct_dictionary(input, crate::reader::MAX_NESTING_DEPTH, true)?;
     let rest = space(rest)?.0;
     let Some(rest) = rest.strip_prefix(b"stream") else {
         return Err(ParseErr::Error(NomError::from_error_kind(
@@ -882,9 +892,11 @@ fn try_direct_reference(input: ParserInput) -> Option<(ParserInput, Object)> {
     if index == 0 {
         return None;
     }
+    // ISO 32000-1 Table 1 makes NUL (0x00) white space, as the
+    // token scanner already does (bug_782596: `1 0\0R`).
     let spaces = input[index..]
         .iter()
-        .take_while(|byte| byte.is_ascii_whitespace())
+        .take_while(|byte| is_whitespace(**byte))
         .count();
     if spaces == 0 {
         return None;
@@ -901,7 +913,7 @@ fn try_direct_reference(input: ParserInput) -> Option<(ParserInput, Object)> {
     }
     let spaces = input[index..]
         .iter()
-        .take_while(|byte| byte.is_ascii_whitespace())
+        .take_while(|byte| is_whitespace(**byte))
         .count();
     if spaces == 0 {
         return None;
@@ -923,7 +935,7 @@ fn try_direct_reference(input: ParserInput) -> Option<(ParserInput, Object)> {
 }
 
 
-fn direct_array(input: ParserInput, depth: usize) -> NomResult<Vec<Object>> {
+fn direct_array(input: ParserInput, depth: usize, stream_dict: bool) -> NomResult<Vec<Object>> {
     let Some(rest) = input.strip_prefix(b"[") else {
         return Err(ParseErr::Error(NomError::from_error_kind(
             input,
@@ -939,13 +951,13 @@ fn direct_array(input: ParserInput, depth: usize) -> NomResult<Vec<Object>> {
         if rest.starts_with(b">>") || rest.starts_with(b"endobj") {
             return Ok((rest, items));
         }
-        let (next, item) = direct_value(rest, depth - 1)?;
+        let (next, item) = direct_value(rest, depth - 1, stream_dict)?;
         items.push(item);
         rest = space(next)?.0;
     }
 }
 
-fn direct_dictionary(input: ParserInput, depth: usize) -> NomResult<Dictionary> {
+fn direct_dictionary(input: ParserInput, depth: usize, stream_dict: bool) -> NomResult<Dictionary> {
     let Some(rest) = input.strip_prefix(b"<<") else {
         return Err(ParseErr::Error(NomError::from_error_kind(
             input,
@@ -958,18 +970,18 @@ fn direct_dictionary(input: ParserInput, depth: usize) -> NomResult<Dictionary> 
         if rest.starts_with(b">>") {
             return Ok((&rest[2..], dict.finish()));
         }
-        if rest.starts_with(b"endobj") {
+        if rest.starts_with(b"endobj") || (stream_dict && stream_terminator(rest)) {
             return Ok((rest, dict.finish()));
         }
         let (next, key) = name_pdf(rest)?;
         let (next, _) = space(next)?;
-        let (next, value) = direct_value(next, depth - 1)?;
+        let (next, value) = direct_value(next, depth - 1, stream_dict)?;
         dict.set(key, value);
         rest = space(next)?.0;
     }
 }
 
-fn direct_value(input: ParserInput, depth: usize) -> NomResult<Object> {
+fn direct_value(input: ParserInput, depth: usize, stream_dict: bool) -> NomResult<Object> {
     if depth == 0 {
         return Err(ParseErr::Failure(NomError::from_error_kind(
             input,
@@ -987,14 +999,14 @@ fn direct_value(input: ParserInput, depth: usize) -> NomResult<Object> {
         }
         Some(b'<') => {
             if input.get(1) == Some(&b'<') {
-                let (rest, dictionary) = direct_dictionary(input, depth)?;
+                let (rest, dictionary) = direct_dictionary(input, depth, stream_dict)?;
                 Ok((rest, Object::Dictionary(dictionary)))
             } else {
                 hexadecimal_string(input)
             }
         }
         Some(b'[') => {
-            let (rest, array) = direct_array(input, depth)?;
+            let (rest, array) = direct_array(input, depth, stream_dict)?;
             Ok((rest, Object::Array(array)))
         }
         Some(b't') if input.starts_with(b"true") => Ok((&input[4..], Object::Boolean(true))),
@@ -1013,7 +1025,7 @@ fn direct_value(input: ParserInput, depth: usize) -> NomResult<Object> {
 }
 
 fn _direct_objects(depth: usize) -> impl Fn(ParserInput) -> NomResult<Object> {
-    move |input| direct_value(input, depth)
+    move |input| direct_value(input, depth, false)
 }
 
 fn _direct_object(depth: usize) -> impl Fn(ParserInput) -> NomResult<Object> {
@@ -1024,7 +1036,7 @@ fn _direct_object(depth: usize) -> impl Fn(ParserInput) -> NomResult<Object> {
                 ErrorKind::TooLarge,
             )));
         }
-        let (rest, value) = direct_value(input, depth - 1)?;
+        let (rest, value) = direct_value(input, depth - 1, false)?;
         let (rest, _) = space(rest)?;
         Ok((rest, value))
     }
@@ -1051,7 +1063,7 @@ fn object<'a>(
         Ok(result) => Ok(result),
         Err(ParseErr::Failure(error)) => Err(ParseErr::Failure(error)),
         Err(_) => {
-            let (rest, value) = direct_value(input, crate::reader::MAX_NESTING_DEPTH)?;
+            let (rest, value) = direct_value(input, crate::reader::MAX_NESTING_DEPTH, false)?;
             let (rest, _) = space(rest)?;
             Ok((rest, value))
         }
@@ -1287,7 +1299,7 @@ fn trailer(input: ParserInput) -> NomResult<Dictionary> {
         .strip_prefix(b"trailer")
         .ok_or_else(|| ParseErr::Error(NomError::from_error_kind(input, ErrorKind::Tag)))?;
     let (rest, _) = space(rest)?;
-    let (rest, dictionary) = direct_dictionary(rest, crate::reader::MAX_NESTING_DEPTH)?;
+    let (rest, dictionary) = direct_dictionary(rest, crate::reader::MAX_NESTING_DEPTH, false)?;
     let (rest, _) = space(rest)?;
     Ok((rest, dictionary))
 }

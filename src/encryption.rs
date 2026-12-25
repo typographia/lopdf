@@ -61,6 +61,17 @@ pub enum DecryptionError {
     StringPrep(#[from] stringprep::Error),
     #[error("invalid padding encountered when decrypting, key might be incorrect")]
     Padding,
+    /// A recovered Adobe.PubSec file key does not match the length required
+    /// by the active crypt filter (for example the FRC fixtures carry a
+    /// 24-byte key while declaring /CFM /AESV2, which needs 16 bytes).
+    #[error(
+        "Adobe.PubSec file encryption key is {actual} bytes but /CFM /{method} requires {expected}"
+    )]
+    KeyLengthMismatch {
+        method: String,
+        actual: usize,
+        expected: String,
+    },
 }
 
 bitflags! {
@@ -537,6 +548,73 @@ fn aes256_state(
     })
 }
 
+fn pubsec_filter_dict<'a>(encrypted: &'a Dictionary, name: &[u8]) -> Option<&'a Dictionary> {
+    encrypted
+        .get_opt(b"CF")
+        .and_then(|cf| cf.as_dict().ok())
+        .and_then(|cf| cf.get_opt(name))
+        .and_then(|filter| filter.as_dict().ok())
+}
+
+/// Reject a recovered Adobe.PubSec key whose byte length cannot be used by
+/// the declared crypt filter.  `AESV2`/`AESV3` have fixed key sizes
+/// (ISO 32000-1 Table 25); RC4 uses the 40..128-bit `/Length`, defaulting to
+/// accepting any PDF-legal RC4 key length (5..=16 bytes) when it is absent.
+fn validate_pubsec_key_length(
+    method: &[u8],
+    actual: usize,
+    declared_bits: Option<i64>,
+) -> Result<(), DecryptionError> {
+    let mismatch = |method: &[u8], expected: String| DecryptionError::KeyLengthMismatch {
+        method: String::from_utf8_lossy(method).into_owned(),
+        actual,
+        expected,
+    };
+    match method {
+        b"Identity" | b"None" => Ok(()),
+        b"AESV2" => {
+            if actual == 16 {
+                Ok(())
+            } else {
+                Err(mismatch(method, "16 bytes".to_string()))
+            }
+        }
+        b"AESV3" => {
+            if actual == 32 {
+                Ok(())
+            } else {
+                Err(mismatch(method, "32 bytes".to_string()))
+            }
+        }
+        b"V2" | b"" => {
+            if let Some(bits) = declared_bits {
+                if bits <= 0 || bits % 8 != 0 || !(40..=128).contains(&bits) {
+                    return Err(mismatch(
+                        b"V2",
+                        format!("a valid /Length (40-128 bits), found {bits}"),
+                    ));
+                }
+                let expected = (bits / 8) as usize;
+                if actual == expected {
+                    Ok(())
+                } else {
+                    Err(mismatch(
+                        b"V2",
+                        format!("{expected} bytes (/Length {bits})"),
+                    ))
+                }
+            } else if (5..=16).contains(&actual) {
+                Ok(())
+            } else {
+                Err(mismatch(b"V2", "5 to 16 bytes".to_string()))
+            }
+        }
+        // Unknown CFM is mapped to Identity by get_crypt_filters, so it
+        // never consumes the file key.
+        _ => Ok(()),
+    }
+}
+
 impl EncryptionState {
     pub fn version(&self) -> i64 {
         self.version
@@ -803,23 +881,78 @@ impl EncryptionState {
                 .map(|value| value.to_vec())
                 .unwrap_or_default()
         };
+        let outer_length = encrypted.get(b"Length").and_then(Object::as_i64).ok();
+        let mut crypt_filters = document.get_crypt_filters();
+        let (stream_filter, string_filter) = if version >= 4 {
+            (
+                name(b"StmF").unwrap_or_else(|| b"Identity".to_vec()),
+                name(b"StrF").unwrap_or_else(|| b"Identity".to_vec()),
+            )
+        } else {
+            // V1/V2 carry no /CF; the legacy RC4 cipher consumes the file key.
+            crypt_filters.clear();
+            (Vec::new(), Vec::new())
+        };
+        let embedded_file_filter = name(b"EFF");
+
+        // The public-key crypt filter dictionary carries /Length and
+        // /EncryptMetadata (ISO 32000-1 Table 26), while some producers put
+        // them on the outer /Encrypt dictionary.  Prefer the filter entry,
+        // then fall back to the outer dictionary.
+        let effective_filter =
+            if version >= 4 && !stream_filter.is_empty() && stream_filter != b"Identity" {
+                pubsec_filter_dict(encrypted, &stream_filter)
+            } else {
+                None
+            };
+        let encrypt_metadata = encrypted
+            .get(b"EncryptMetadata")
+            .and_then(Object::as_bool)
+            .ok()
+            .or_else(|| {
+                effective_filter
+                    .and_then(|filter| filter.get(b"EncryptMetadata").and_then(Object::as_bool).ok())
+            })
+            .unwrap_or(true);
+        let key_length_bits = outer_length.or_else(|| {
+            effective_filter.and_then(|filter| filter.get(b"Length").and_then(Object::as_i64).ok())
+        });
+
+        if version < 4 {
+            validate_pubsec_key_length(b"V2", file_key.len(), outer_length)?;
+        } else {
+            let mut filter_names = vec![stream_filter.clone(), string_filter.clone()];
+            if let Some(eff) = embedded_file_filter.as_ref() {
+                filter_names.push(eff.clone());
+            }
+            filter_names.sort();
+            filter_names.dedup();
+            for filter_name in filter_names {
+                if filter_name.is_empty() || filter_name == b"Identity" {
+                    continue;
+                }
+                let Some(filter) = pubsec_filter_dict(encrypted, &filter_name) else {
+                    continue;
+                };
+                let method = filter
+                    .get_opt(b"CFM")
+                    .and_then(|object| object.as_name().ok())
+                    .unwrap_or(b"Identity");
+                let filter_length = filter.get(b"Length").and_then(Object::as_i64).ok();
+                validate_pubsec_key_length(method, file_key.len(), filter_length.or(outer_length))?;
+            }
+        }
+
         Ok(Self {
             version,
             revision,
-            key_length: encrypted
-                .get(b"Length")
-                .and_then(Object::as_i64)
-                .ok()
-                .map(|length| length as usize),
-            encrypt_metadata: encrypted
-                .get(b"EncryptMetadata")
-                .and_then(Object::as_bool)
-                .unwrap_or(true),
-            crypt_filters: document.get_crypt_filters(),
+            key_length: key_length_bits.and_then(|length| usize::try_from(length).ok()),
+            encrypt_metadata,
+            crypt_filters,
             file_encryption_key: file_key,
-            stream_filter: name(b"StmF").unwrap_or_else(|| b"Identity".to_vec()),
-            string_filter: name(b"StrF").unwrap_or_else(|| b"Identity".to_vec()),
-            embedded_file_filter: name(b"EFF"),
+            stream_filter,
+            string_filter,
+            embedded_file_filter,
             owner_value: value(b"O"),
             owner_encrypted: value(b"OE"),
             user_value: value(b"U"),

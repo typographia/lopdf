@@ -41,7 +41,7 @@ pub enum Error {
     #[error("couldn't parse input")]
     Parse(#[from] ParseError),
     /// Error when decrypting the contents of the file
-    #[error("decryption error")]
+    #[error("decryption error: {0}")]
     Decryption(#[from] encryption::DecryptionError),
     /// Dictionary key was not found.
     #[error("missing required dictionary key \"{0}\"")]

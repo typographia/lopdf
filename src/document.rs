@@ -232,13 +232,31 @@ impl Document {
     }
 
     /// Get dictionary object by id.
+    ///
+    /// A stream is a dictionary plus data, so its dictionary is accepted just
+    /// as pdfium's `CPDF_Object::GetDict` does.  Damaged files (for example
+    /// bug_782596) use a stream object as the catalog or a page dictionary.
     pub fn get_dictionary(&self, id: ObjectId) -> Result<&Dictionary> {
-        self.get_object(id).and_then(Object::as_dict)
+        match self.get_object(id)? {
+            Object::Dictionary(dict) => Ok(dict),
+            Object::Stream(stream) => Ok(&stream.dict),
+            other => Err(Error::ObjectType {
+                expected: "Dictionary",
+                found: other.enum_variant(),
+            }),
+        }
     }
 
     /// Get a mutable dictionary object by id.
     pub fn get_dictionary_mut(&mut self, id: ObjectId) -> Result<&mut Dictionary> {
-        self.get_object_mut(id).and_then(Object::as_dict_mut)
+        match self.get_object_mut(id)? {
+            Object::Dictionary(dict) => Ok(dict),
+            Object::Stream(stream) => Ok(&mut stream.dict),
+            other => Err(Error::ObjectType {
+                expected: "Dictionary",
+                found: other.enum_variant(),
+            }),
+        }
     }
 
     /// Get dictionary in dictionary by key.
@@ -717,13 +735,34 @@ impl Document {
     /// id for every leaf.  Damaged files sometimes write the dictionary in
     /// place instead of a reference; pdfium and pdf.js both materialise it.
     pub(crate) fn materialize_inline_pages(&mut self) -> Result<()> {
-        let Some(pages_id) = self
+        let Some(pages_value) = self
             .catalog()
             .ok()
             .and_then(|catalog| catalog.get(b"Pages").ok())
-            .and_then(|pages| pages.as_reference().ok())
+            .cloned()
         else {
             return Ok(());
+        };
+        let pages_id = match pages_value {
+            Object::Reference(id) => id,
+            Object::Dictionary(pages) => {
+                let id = self.add_object(Object::Dictionary(pages));
+                if let Ok(root_id) = self.trailer.get(b"Root").and_then(Object::as_reference)
+                    && let Some(catalog) = self.objects.get_mut(&root_id)
+                {
+                    match catalog {
+                        Object::Dictionary(dict) => {
+                            dict.set("Pages", Object::Reference(id));
+                        }
+                        Object::Stream(stream) => {
+                            stream.dict.set("Pages", Object::Reference(id));
+                        }
+                        _ => {}
+                    }
+                }
+                id
+            }
+            _ => return Ok(()),
         };
         let mut visited = std::collections::BTreeSet::new();
         self.materialize_inline_pages_in(pages_id, &mut visited, 0)
@@ -1218,6 +1257,10 @@ struct PageTreeIter<'a> {
     doc: &'a Document,
     stack: Vec<&'a [Object]>,
     kids: Option<&'a [Object]>,
+    /// A root page-tree node without `/Kids` that is itself a leaf page
+    /// (`bug_782596`: `/Pages` points back at the root dictionary).  pdfium
+    /// counts a `/Pages` dictionary with no `/Kids` as one page.
+    single_page: Option<ObjectId>,
     /// Bound on the Kids slots visited.  A page leaf may legitimately appear
     /// more than once (and malformed files repeat it), so the object count is
     /// only a floor: a shell document holds just the page tree, while its
@@ -1239,9 +1282,19 @@ impl<'a> PageTreeIter<'a> {
             // at it is a self-reference and must not be descended.
             let mut visited = std::collections::BTreeSet::new();
             visited.insert(page_tree_id);
+            let kids = Self::kids(doc, page_tree_id);
+            let single_page = if kids.is_none() {
+                doc.get_dictionary(page_tree_id)
+                    .ok()
+                    .filter(|dict| Self::is_leaf(dict))
+                    .map(|_| page_tree_id)
+            } else {
+                None
+            };
             Self {
                 doc,
-                kids: Self::kids(doc, page_tree_id),
+                kids,
+                single_page,
                 stack: Vec::with_capacity(32),
                 iter_limit: Self::iteration_limit(doc),
                 visited,
@@ -1250,11 +1303,21 @@ impl<'a> PageTreeIter<'a> {
             Self {
                 doc,
                 kids: None,
+                single_page: None,
                 stack: Vec::new(),
                 iter_limit: Self::iteration_limit(doc),
                 visited: std::collections::BTreeSet::new(),
             }
         }
+    }
+
+    fn is_leaf(dict: &Dictionary) -> bool {
+        let is_page = dict.get_type().map(|kind| kind == b"Page").unwrap_or(false);
+        let is_pages = dict
+            .get_type()
+            .map(|kind| kind == b"Pages")
+            .unwrap_or_else(|_| dict.has(b"Kids"));
+        is_page || (!is_pages && !dict.has(b"Kids"))
     }
 
     fn iteration_limit(doc: &Document) -> usize {
@@ -1274,6 +1337,9 @@ impl Iterator for PageTreeIter<'_> {
     type Item = ObjectId;
 
     fn next(&mut self) -> Option<Self::Item> {
+        if let Some(page) = self.single_page.take() {
+            return Some(page);
+        }
         loop {
             while let Some((kid, new_kids)) = self.kids.and_then(|k| k.split_first()) {
                 if self.iter_limit == 0 {
@@ -1330,7 +1396,7 @@ impl Iterator for PageTreeIter<'_> {
     fn size_hint(&self) -> (usize, Option<usize>) {
         let kids = self.kids.unwrap_or(&[]);
 
-        let nb_pages: usize = kids
+        let mut nb_pages: usize = kids
             .iter()
             .chain(self.stack.iter().flat_map(|k| k.iter()))
             .map(|kid| {
@@ -1353,6 +1419,9 @@ impl Iterator for PageTreeIter<'_> {
                 }
             })
             .sum();
+        if self.single_page.is_some() {
+            nb_pages += 1;
+        }
 
         (nb_pages, Some(nb_pages))
     }
