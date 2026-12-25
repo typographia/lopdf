@@ -345,6 +345,33 @@ impl ToUnicodeCMap {
         self.single[(code_len - 1) as usize].insert(code, target);
     }
 
+    pub fn entries(&self, limit: usize) -> Vec<(SourceCode, CodeLen, Vec<u16>)> {
+        let mut entries = Vec::new();
+        for code_len_idx in 0..self.single.len() {
+            let code_len = (code_len_idx + 1) as CodeLen;
+            for (&code, target) in &self.single[code_len_idx] {
+                if entries.len() >= limit {
+                    return entries;
+                }
+                entries.push((code, code_len, value_for_code(target, code, code)));
+            }
+            for (range, target) in self.bf_ranges[code_len_idx].iter() {
+                for code in range.clone() {
+                    if entries.len() >= limit {
+                        return entries;
+                    }
+                    if let BfRangeTarget::ArrayOfHexStrings(values) = target
+                        && (code - *range.start()) as usize >= values.len()
+                    {
+                        continue;
+                    }
+                    entries.push((code, code_len, value_for_code(target, code, *range.start())));
+                }
+            }
+        }
+        entries
+    }
+
     /// Gets the source code(s) for a given Unicode sequence.
     /// Prioritizes shorter byte sequences if multiple mappings exist.
     pub fn get_source_codes_for_unicode(
