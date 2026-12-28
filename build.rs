@@ -14,7 +14,7 @@ fn main() {
     let manifest = env::var("CARGO_MANIFEST_DIR").expect("manifest dir");
     let out_dir = env::var("OUT_DIR").expect("out dir");
     let directory = Path::new(&manifest).join("src/encodings/data");
-    let quality = if env::var("PROFILE").as_deref() == Ok("release") {
+    let quality = if env::var("OPT_LEVEL").as_deref() != Ok("0") {
         11
     } else {
         9

@@ -423,6 +423,18 @@ impl AdobeBase {
     }
 }
 
+/// Returns the CID-to-UTF-16 table for one predefined Adobe UCS2 collection.
+pub fn adobe_ucs2_table(name: &str) -> Option<&'static [Option<u32>]> {
+    let base = match name {
+        "Adobe-Japan1-UCS2" => AdobeBase::Japan1,
+        "Adobe-GB1-UCS2" => AdobeBase::Gb1,
+        "Adobe-CNS1-UCS2" => AdobeBase::Cns1,
+        "Adobe-Korea1-UCS2" => AdobeBase::Korea1,
+        _ => return None,
+    };
+    base.table()
+}
+
 /// Decode a packed UTF-16 destination: one unit or a surrogate pair.
 fn adobe_utf16_units(value: u32) -> Vec<u16> {
     if value <= 0xffff {
