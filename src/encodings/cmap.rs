@@ -219,23 +219,11 @@ impl ToUnicodeCMap {
         for code_len_idx in 0..cmap.bf_ranges.len() {
             let code_len = (code_len_idx + 1) as u8;
             for (&src_code, target) in &cmap.single[code_len_idx] {
-                push_reverse_mapping(
-                    &mut rev_map,
-                    target,
-                    src_code,
-                    src_code,
-                    code_len,
-                );
+                push_reverse_mapping(&mut rev_map, target, src_code, src_code, code_len);
             }
             for (range, target) in cmap.bf_ranges[code_len_idx].iter() {
                 for src_code in range.clone() {
-                    push_reverse_mapping(
-                        &mut rev_map,
-                        target,
-                        src_code,
-                        *range.start(),
-                        code_len,
-                    );
+                    push_reverse_mapping(&mut rev_map, target, src_code, *range.start(), code_len);
                 }
             }
         }
@@ -424,20 +412,14 @@ impl AdobeBase {
         static GB1: OnceLock<Option<Vec<Option<u32>>>> = OnceLock::new();
         static CNS1: OnceLock<Option<Vec<Option<u32>>>> = OnceLock::new();
         static KOREA1: OnceLock<Option<Vec<Option<u32>>>> = OnceLock::new();
-        let (slot, data): (&'static OnceLock<Option<Vec<Option<u32>>>>, &'static [u8]) = match self
-        {
-            Self::Japan1 => (
-                &JAPAN1,
-                include_bytes!("data/Adobe-Japan1-UCS2.bcmap") as &[u8],
-            ),
-            Self::Gb1 => (&GB1, include_bytes!("data/Adobe-GB1-UCS2.bcmap") as &[u8]),
-            Self::Cns1 => (&CNS1, include_bytes!("data/Adobe-CNS1-UCS2.bcmap") as &[u8]),
-            Self::Korea1 => (
-                &KOREA1,
-                include_bytes!("data/Adobe-Korea1-UCS2.bcmap") as &[u8],
-            ),
+        let (slot, index): (&'static OnceLock<Option<Vec<Option<u32>>>>, usize) = match self {
+            Self::Japan1 => (&JAPAN1, 0),
+            Self::Gb1 => (&GB1, 1),
+            Self::Cns1 => (&CNS1, 2),
+            Self::Korea1 => (&KOREA1, 3),
         };
-        slot.get_or_init(|| read_adobe_ucs2(data)).as_deref()
+        let data = super::bundled::adobe_ucs2_cmap(index)?;
+        slot.get_or_init(|| read_adobe_ucs2(&data)).as_deref()
     }
 }
 
